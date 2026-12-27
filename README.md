@@ -10,17 +10,30 @@ A small script that deletes your posts, replies and reposts on X (Twitter). It r
 
 1. On a computer, log in to X and open your own profile: `https://x.com/<your name>`
 2. Open the console: press `F12` (Mac: `Cmd`+`Option`+`J` in Chrome) and choose **Console**.
-3. Open [delete-tweets.js](delete-tweets.js) and copy all of it.
-4. To keep some posts, add their IDs to `KEEP` at the top. The ID is the number at the end of the post's address.
-5. Paste the script into the console, press `Enter` and confirm.
-6. Leave the tab open and the computer awake.
-7. When it says nothing is left, do the same on your **Replies** tab: `https://x.com/<your name>/with_replies`
+3. Open [delete-tweets.js](delete-tweets.js), copy all of it, paste it into the console and press `Enter`.
+4. A small panel appears at the bottom right:
+   - **Preview** lists in the console what would be deleted, without deleting anything.
+   - **Delete** asks once more and then starts.
+   - **Stop** ends it at any time.
+5. Leave the tab open and the computer awake. The script goes on to your replies by itself.
 
-**To stop:** reload the page, or type `__stopWipe = true` in the console.
+## Settings
+
+All optional, at the top of the script. Change them before you paste it.
+
+| Setting | What it does |
+|---|---|
+| `KEEP` | Posts to keep, as links or IDs: `['https://x.com/you/status/123', '456']` |
+| `DELETE_BEFORE` | Only delete posts older than this day: `'2024-01-31'` |
+| `KEEP_FROM_LIKES` | Keep your own posts with at least this many likes: `100` |
+| `DELETE_REPOSTS` | `false` leaves your reposts alone |
+| `INCLUDE_REPLIES` | `false` stays on the tab you are on |
+
+For reposts, X shows the date of the original post, so `DELETE_BEFORE` goes by that date.
 
 ## Good to know
 
-- It only runs on the profile of the account you're logged in to, and asks before it starts.
+- It only runs on the profile of the account you're logged in to, and stops if you leave it.
 - Your browser may ask you to type "allow pasting" first. That warning is there for a good reason: only paste code you have read or trust.
 - If it finds nothing to delete, set X to English. The script recognises the word "Delete" in a few languages only.
 - X shows only part of the posts of large accounts. If your profile still counts posts at the end, reload and run it again later.
