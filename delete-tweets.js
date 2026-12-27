@@ -10,15 +10,43 @@
   // Text of the "Delete" menu entry. If yours is missing, add it or set X to English.
   const DELETE_WORDS = ['Delete', 'Löschen', 'حذف', 'Supprimer', 'Eliminar', 'Elimina', 'Excluir', 'Verwijderen', 'Sil'];
 
+  // X serves two builds of its website. The classic one marks everything with data-testid; the new one has none,
+  // so there buttons are found by their label. Everything below tries data-testid first.
+  const MORE_LABELS = ['More', 'Mehr', 'بیشتر', 'المزيد', 'Plus', 'Más', 'Altro', 'Mais', 'Meer', 'Daha fazla'];
+  const UNDO_REPOST = /^(undo repost|repost rückgängig machen)/i;
+  const SHOW_MORE = /^(show more|mehr anzeigen|نمایش بیشتر)$/i;
+
   const $ = (sel, root = document) => root.querySelector(sel);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   if (window.__wipeRunning) return console.log('Already open: use the panel at the bottom right.');
   // Only ever run on the profile of the account that is logged in.
-  const me = $('a[data-testid="AppTabBar_Profile_Link"]')?.getAttribute('href')?.slice(1).toLowerCase();
+  const findMe = () => {
+    const classic = $('a[data-testid="AppTabBar_Profile_Link"]')?.getAttribute('href');
+    if (classic) return classic.slice(1).toLowerCase();
+    const names = new Set();
+    for (const a of document.querySelectorAll('nav a[aria-label="Profile"], header a[aria-label="Profile"]')) {
+      const name = /^\/(\w+)\/?$/.exec(new URL(a.href, location.origin).pathname)?.[1];
+      if (name) names.add(name.toLowerCase());
+    }
+    for (const el of document.querySelectorAll('[data-testid="SideNav_AccountSwitcher_Button"] *, button[aria-label="Account menu"] *')) {
+      if (!el.children.length && /^@\w+$/.test(el.textContent.trim())) names.add(el.textContent.trim().slice(1).toLowerCase());
+    }
+    // X shows "Edit profile" only on your own profile.
+    const edit = [...document.querySelectorAll('[data-testid="editProfileButton"], a[href$="/settings/profile"], main button')].some(
+      (el) => !el.closest('article') && (el.tagName === 'A' || el.dataset.testid || el.textContent.trim() === 'Edit profile'),
+    );
+    const here = /^\/(\w+)(\/with_replies)?\/?$/.exec(location.pathname)?.[1];
+    if (edit && here) names.add(here.toLowerCase());
+    return names.size === 1 ? [...names][0] : null; // none, or they disagree: don't guess
+  };
+  const me = findMe();
   const onMyProfile = () => /^\/(\w+)(\/with_replies)?\/?$/.exec(location.pathname)?.[1].toLowerCase() === me;
-  if (!me || !onMyProfile()) {
-    return console.log(`%cOpen your own profile first${me ? `: https://x.com/${me}` : ' and log in'}. Then run the script again.`, 'font-weight:bold;color:red');
+  if (!me) {
+    return console.log('%cI can’t tell which account is logged in, so nothing was deleted. Log in, open your own profile (the page with "Edit profile"), wait until it has loaded and run the script again.', 'font-weight:bold;color:red');
+  }
+  if (!onMyProfile()) {
+    return console.log(`%cOpen your own profile first: https://x.com/${me}. Then run the script again.`, 'font-weight:bold;color:red');
   }
 
   // ---- Settings -------------------------------------------------------------
@@ -162,33 +190,94 @@
   };
 
   // ---- Reading posts --------------------------------------------------------
+  const isClassic = (art) => !!$('[data-testid]', art);
+  const linkId = (a) => /\/status\/(\d+)/.exec(a?.getAttribute('href') ?? '')?.[1];
+  const repostButton = (art) =>
+    $('[data-testid="unretweet"]', art) ?? (isClassic(art) ? null : [...art.querySelectorAll('button[aria-label]')].find((b) => /repost/i.test(b.getAttribute('aria-label'))));
+
+  /** "1,234 Likes. Like" -> 1234, "1.2K Likes" -> 1200 */
+  const countIn = (label) => {
+    const [, digits, unit] = /(\d[\d.,\s]*)([KMB]\b)?/i.exec(label) ?? [];
+    if (!digits) return 0;
+    if (unit) return parseFloat(digits.replace(',', '.')) * { K: 1e3, M: 1e6, B: 1e9 }[unit.toUpperCase()];
+    return Number(digits.replace(/\D/g, ''));
+  };
+
+  /** New build: the post's own text, without that of a quoted post. If in doubt, less text for `only` and more for `except`. */
+  const readText = (art, link, id) => {
+    // A quoted post is the largest block around its link that holds neither our own link nor a second text.
+    const quotes = [...art.querySelectorAll('a[href*="/status/"]')].filter((a) => linkId(a) !== id).map((a) => {
+      let box = a;
+      while (box.parentElement !== art && !box.parentElement.contains(link) && box.parentElement.querySelectorAll('[lang]').length < 2) box = box.parentElement;
+      return box;
+    });
+    const quoted = (el) => !!el.closest('[role="link"]') || quotes.some((q) => q.contains(el));
+    const all = `${art.innerText}\n${art.textContent}`;
+    const cutOff = [...art.querySelectorAll('button, a, span')].some((el) => SHOW_MORE.test(el.textContent.trim()));
+    const marked = [...art.querySelectorAll('[lang]')];
+    if (marked.length) {
+      const text = marked.find((el) => !quoted(el))?.innerText ?? '';
+      return { text, exceptText: text || all, cutOff: cutOff || /…\s*$/.test(text) };
+    }
+    // The text isn't marked: take what follows the date, without buttons, quotes and link previews.
+    let text = '';
+    let last = null;
+    const walker = document.createTreeWalker(art, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const el = node.parentElement;
+      const after = link.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING && !link.contains(node);
+      const a = el.closest('a');
+      if (!after || quoted(el) || el.closest('button, time, [role="button"]') || (a && !/^\/(hashtag\/|search|\w+\/?$)/.test(a.getAttribute('href') ?? ''))) continue;
+      let block = el;
+      while (block !== art && getComputedStyle(block).display.startsWith('inline')) block = block.parentElement;
+      text += (last && last !== block ? '\n' : '') + node.data;
+      last = block;
+    }
+    return { text: text.trim(), exceptText: all, cutOff: cutOff || /…\s*$/.test(text) };
+  };
+
   const read = (art) => {
-    // Own text only, not that of a quoted post.
-    const textEl = [...art.querySelectorAll('[data-testid="tweetText"]')].find((el) => !el.closest('[role="link"]'));
+    const classic = isClassic(art);
     // The post's own date links to it; other links may belong to a quoted post.
-    const time = $('time', art);
-    const link = time?.closest('a[href*="/status/"]');
-    const id = /\/status\/(\d+)/.exec(link?.getAttribute('href') ?? '')?.[1];
+    const link = classic ? $('time', art)?.closest('a[href*="/status/"]') : $('a[href*="/status/"]', art);
+    const id = linkId(link);
     if (!id) return null; // an ad, or still loading
-    const author = /^\/(\w+)\/status\//.exec(link.getAttribute('href'))?.[1].toLowerCase();
-    const likes = $('[data-testid="like"], [data-testid="unlike"]', art)?.getAttribute('aria-label') ?? '';
+    const author = /^\/(\w+)\/status\//.exec(new URL(link.href, location.origin).pathname)?.[1].toLowerCase();
+    const mine = author === me;
+    const time = [...art.querySelectorAll('time')].find((t) => linkId(t.closest('a[href*="/status/"]')) === id);
+    // Without a date on the page: post IDs since late 2010 contain it. Otherwise it stays unknown.
+    const date = time ? Date.parse(time.getAttribute('datetime')) : id.length >= 15 ? Number((BigInt(id) >> 22n) + 1288834974657n) : NaN;
+    const base = { id, art, mine, date };
+
+    if (classic) {
+      // Own text only, not that of a quoted post.
+      const text = [...art.querySelectorAll('[data-testid="tweetText"]')].find((el) => !el.closest('[role="link"]'))?.textContent ?? '';
+      return {
+        ...base,
+        reposted: !!repostButton(art),
+        likes: countIn($('[data-testid="like"], [data-testid="unlike"]', art)?.getAttribute('aria-label') ?? ''),
+        text,
+        exceptText: text,
+        cutOff: !!$('[data-testid="tweet-text-show-more-link"]', art),
+      };
+    }
+    const like = [...art.querySelectorAll('button[aria-label]')].map((b) => b.getAttribute('aria-label')).find((l) => /^(\d[\d.,\s]*[KMB]?\s*)?(un)?like[sd]?\b/i.test(l));
     return {
-      id,
-      art,
-      mine: author === me,
-      reposted: !!$('[data-testid="unretweet"]', art),
-      date: Date.parse(time.getAttribute('datetime')),
-      likes: Number((/\d[\d.,\s]*/.exec(likes)?.[0] ?? '0').replace(/\D/g, '')),
-      text: textEl?.textContent ?? '',
-      cutOff: !!$('[data-testid="tweet-text-show-more-link"]', art),
+      ...base,
+      reposted: !mine && !!repostButton(art),
+      // The label may not say whether it is our repost (or, among the replies, a post we answered): the menu does.
+      unsure: !mine && !/reposted/i.test(repostButton(art)?.getAttribute('aria-label') ?? ''),
+      likes: like === undefined ? NaN : countIn(like), // NaN: unknown
+      ...readText(art, link, id),
     };
   };
   const wanted = (p) => {
-    if (p.mine ? rules.likes && p.likes >= rules.likes : !p.reposted || !settings.reposts) return false;
+    if (p.mine ? rules.likes && !(p.likes < rules.likes) : !p.reposted || !settings.reposts) return false;
     if (rules.keep.has(p.id) || (rules.before !== Infinity && !(p.date < rules.before))) return false;
     if (rules.only && !rules.only(p.text)) return false;
     // A long tweet is cut off in the list: a word to keep might be in the hidden part, so leave it.
-    return !(rules.except && (p.cutOff || rules.except(p.text)));
+    return !(rules.except && (p.cutOff || rules.except(p.exceptText)));
   };
   const posts = () => [...document.querySelectorAll('article')].map(read).filter(Boolean);
 
@@ -201,28 +290,71 @@
     }
     return null;
   };
-  /** 'done', 'failed' (probably the limit) or 'skip' (no "Delete" in the menu). */
-  const remove = async ({ id, art, mine }) => {
-    if (!mine) {
-      $('[data-testid="unretweet"]', art).click();
+  const menuItems = () => [...document.querySelectorAll('[role="menuitem"]')];
+  const closeMenu = async () => {
+    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await sleep(500);
+  };
+  /** Click a button and return the entries of the menu it opens; never those of a menu that was already there. */
+  const openMenu = async (button) => {
+    const old = new Set(menuItems());
+    const items = () => menuItems().filter((m) => !old.has(m));
+    button?.click();
+    await waitFor(() => items().length);
+    return items();
+  };
+  const undoIn = (items) => items.find((m) => m.matches('[data-testid="unretweetConfirm"]')) ?? items.find((m) => UNDO_REPOST.test(m.textContent.trim()));
+  /** New build: does the repost menu offer "Undo repost"? null if the menu doesn't open. Changes nothing. */
+  const isRepost = async (art) => {
+    const items = await openMenu(repostButton(art));
+    await closeMenu();
+    return items.length ? !!undoIn(items) : null;
+  };
+
+  const undoRepost = async ({ id, art }) => {
+    if (isClassic(art)) {
+      repostButton(art).click();
       const ok = await waitFor(() => $('[data-testid="unretweetConfirm"]'));
       ok?.click();
       await sleep(2000); // X shows it as undone at once and takes that back if the limit is reached
-      return ok && !$('[data-testid="unretweet"]', art) ? 'done' : 'failed';
+      return ok && !repostButton(art) ? 'done' : 'failed';
     }
-    $('[data-testid="caret"]', art)?.click();
-    await waitFor(() => $('[role="menuitem"]'));
-    const del = [...document.querySelectorAll('[role="menuitem"]')].find((m) => DELETE_WORDS.some((w) => m.textContent.trim().startsWith(w)));
-    if (!del) {
-      (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      await sleep(500);
+    const undo = undoIn(await openMenu(repostButton(art)));
+    if (!undo) {
+      await closeMenu();
       return 'skip';
     }
+    undo.click();
+    await sleep(2000);
+    const now = posts().find((p) => p.id === id);
+    return !now || (await isRepost(now.art)) === false ? 'done' : 'failed';
+  };
+
+  /** 'done', 'failed' (probably the limit) or 'skip' (nothing we can delete). */
+  const remove = async (p) => {
+    if (!p.mine) return undoRepost(p);
+    const { id, art } = p;
+    const more = $('[data-testid="caret"]', art) ?? [...art.querySelectorAll('button[aria-label]')].find((b) => MORE_LABELS.includes(b.getAttribute('aria-label').trim()));
+    const items = more ? await openMenu(more) : [];
+    const del = items.find((m) => DELETE_WORDS.some((w) => m.textContent.trim().startsWith(w)));
+    if (!del) {
+      await closeMenu();
+      console.log(`Skipped ${id}: I found no ${more ? '"Delete" in its menu' : '"More" button'}. Setting X to English may help.`);
+      return 'skip';
+    }
+    const isDelete = (b) => DELETE_WORDS.includes(b.textContent.trim()) && !b.closest('[role="menuitem"], [role="menu"], article') && !panel.contains(b);
+    const old = new Set(document.querySelectorAll('button'));
     del.click();
-    const ok = await waitFor(() => $('[data-testid="confirmationSheetConfirm"]'));
-    ok?.click();
+    const ok = await waitFor(
+      () =>
+        $('[data-testid="confirmationSheetConfirm"]') ??
+        [...document.querySelectorAll('[role="dialog"] button, [role="alertdialog"] button')].find(isDelete) ??
+        [...document.querySelectorAll('button')].find((b) => !old.has(b) && isDelete(b)),
+    );
+    if (ok) ok.click();
+    else await closeMenu();
     await sleep(1500);
-    return ok && !posts().some((p) => p.id === id) ? 'done' : 'failed';
+    return ok && !posts().some((x) => x.id === id) ? 'done' : 'failed';
   };
 
   /** Scroll through the tab from the top; `visit` handles one post and may return false to end the pass. */
@@ -244,7 +376,10 @@
   const openTab = async (replies) => {
     const there = () => /with_replies/.test(location.pathname) === replies;
     if (there()) return true;
-    [...document.querySelectorAll('a[role="tab"]')].find((a) => a.getAttribute('href').toLowerCase() === `/${me}${replies ? '/with_replies' : ''}`)?.click();
+    const path = `/${me}${replies ? '/with_replies' : ''}`;
+    const links = [...document.querySelectorAll('a[href]')].filter((a) => !a.closest('article') && new URL(a.href, location.origin).pathname.toLowerCase().replace(/\/$/, '') === path);
+    const tab = links.find((a) => a.matches('[role="tab"]')) ?? links[0] ?? [...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent.trim() === (replies ? 'Replies' : 'Posts'));
+    tab?.click();
     await sleep(3000);
     return there();
   };
@@ -252,6 +387,7 @@
   const onTabs = async (work) => {
     if (!settings.replies) return work();
     if (await openTab(false)) await work();
+    else console.log(`I couldn't open your posts. Please run the script again on https://x.com/${me}`);
     if (!active()) return;
     if (await openTab(true)) await work();
     else console.log(`I couldn't open your replies. Please run the script again on https://x.com/${me}/with_replies`);
@@ -259,8 +395,11 @@
 
   const preview = async () => {
     const found = new Map();
+    const seen = new Set();
     await onTabs(() =>
-      pass(found, (p) => {
+      pass(seen, async (p) => {
+        seen.add(p.id);
+        if (p.unsure && !(await isRepost(p.art))) return;
         found.set(p.id, { id: p.id, type: p.mine ? 'post/reply' : 'repost', date: new Date(p.date).toLocaleDateString(), likes: p.likes, text: p.text, link: `https://x.com/i/status/${p.id}` });
         say(`Looking … ${found.size} found so far`);
       }),
