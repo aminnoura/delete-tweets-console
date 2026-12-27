@@ -45,3 +45,7 @@ A small script that deletes your posts, replies and reposts on X (Twitter). It r
 - X's rules restrict automated use of the website, so your account could be limited. Use it at your own risk.
 
 Not affiliated with X.
+
+## License
+
+[MIT](LICENSE)
