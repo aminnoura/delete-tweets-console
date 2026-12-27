@@ -1,18 +1,9 @@
 // Deletes your posts, replies and reposts on X (Twitter) from the browser console.
 // Speed: 50 per half hour, so about 100 per hour. Deleting can't be undone.
+// Paste all of it into the console on your own profile; everything is set in the panel that appears.
 // How to use it: https://aminnoura.github.io/delete-tweets-console/
 
 (async () => {
-  // ---- Settings (all optional) ----------------------------------------------
-  // Posts to keep: links or IDs, e.g. 'https://x.com/you/status/1234567890' or '1234567890'
-  const KEEP = [
-  ];
-  const DELETE_BEFORE = ''; // only posts older than this day, e.g. '2024-01-31'; '' = no limit
-  const KEEP_FROM_LIKES = 0; // keep your own posts with at least this many likes; 0 = off
-  const DELETE_REPOSTS = true; // also undo reposts
-  const INCLUDE_REPLIES = true; // continue on the Replies tab when the Posts tab is done
-  // ---------------------------------------------------------------------------
-
   const BATCH = 50; // deletions per window
   const WINDOW_MIN = 30.5; // X seems to allow about 50 per half hour
   const MAX_TRIES = 5; // give up on a post after this many failed attempts
@@ -30,28 +21,121 @@
     return console.log(`%cOpen your own profile first${me ? `: https://x.com/${me}` : ' and log in'}. Then run the script again.`, 'font-weight:bold;color:red');
   }
 
-  // A mistyped setting must not delete more than intended.
-  const keep = new Set(KEEP.map((k) => /(\d+)\D*$/.exec(String(k).split('?')[0])?.[1]));
-  const before = DELETE_BEFORE ? Date.parse(DELETE_BEFORE) : Infinity;
-  if (keep.has(undefined) || Number.isNaN(before)) {
-    return console.log('%cPlease check KEEP and DELETE_BEFORE: I can’t read one of the values. Nothing was deleted.', 'font-weight:bold;color:red');
-  }
+  // ---- Settings -------------------------------------------------------------
+  // Entered in the panel and remembered in this browser, so a reload doesn't lose them.
+  const STORE = 'delete-tweets-settings';
+  const settings = { keep: '', only: '', except: '', before: '', likes: '', reposts: true, replies: true };
+  try {
+    Object.assign(settings, JSON.parse(localStorage.getItem(STORE)));
+  } catch {} // nothing saved, or storage blocked
+
+  // Same letters, whatever keyboard they were typed on (Arabic/Persian ye and kaf, full-width letters, …).
+  const plain = (text) => text.normalize('NFKC').toLowerCase().replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/\s+/g, ' ');
+  /** "#berlin, old job" -> matches the hashtag or the words as a whole: "art" doesn't match "party". */
+  const matcher = (list) => {
+    const parts = list.split(/[,،\n]/).map((x) => plain(x).trim()).filter(Boolean).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    if (!parts.length) return null;
+    const re = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])(?:${parts.join('|')})(?![\\p{L}\\p{M}\\p{N}_])`, 'u');
+    return (text) => re.test(plain(text));
+  };
+
+  /** Turn the settings into rules. Throws if a value can't be read: a typo must not delete more than intended. */
+  const readRules = () => {
+    const keep = new Set(settings.keep.split(/[\s,]+/).filter(Boolean).map((k) => {
+      const id = /^(?:.*\/status\/)?(\d+)(?:[/?#].*)?$/.exec(k)?.[1];
+      if (!id) throw new Error(`I can’t read this link: ${k}`);
+      return id;
+    }));
+    const before = settings.before ? Date.parse(settings.before) : Infinity;
+    if (Number.isNaN(before)) throw new Error('I can’t read the date.');
+    const likes = settings.likes === '' ? 0 : Number(settings.likes);
+    if (!(likes >= 0)) throw new Error('I can’t read the number of likes.');
+    return { keep, before, likes, only: matcher(settings.only), except: matcher(settings.except) };
+  };
+  let rules;
 
   // ---- Panel ----------------------------------------------------------------
   window.__wipeRunning = true;
   let stopped = false;
   const panel = document.createElement('div');
   Object.assign(panel.style, {
-    position: 'fixed', right: '16px', bottom: '16px', zIndex: 99999, width: '290px', padding: '14px', borderRadius: '12px', direction: 'ltr',
+    position: 'fixed', right: '16px', bottom: '16px', zIndex: 99999, width: '310px', maxHeight: '85vh', overflowY: 'auto', boxSizing: 'border-box', padding: '14px', borderRadius: '12px', direction: 'ltr',
     background: '#15202b', color: '#fff', font: '14px/1.45 system-ui, sans-serif', boxShadow: '0 4px 20px rgba(0,0,0,.4)',
   });
+  // Typing in the panel must not trigger X's keyboard shortcuts.
+  for (const type of ['keydown', 'keypress', 'keyup']) panel.addEventListener(type, (e) => e.stopPropagation());
   const status = document.createElement('div');
+  const form = document.createElement('div');
+  const list = document.createElement('div');
+  Object.assign(list.style, { maxHeight: '35vh', overflowY: 'auto', marginTop: '8px' });
   const buttons = document.createElement('div');
   Object.assign(buttons.style, { display: 'flex', gap: '8px', marginTop: '10px' });
-  panel.append(status, buttons);
+  panel.append(status, form, list, buttons);
   document.body.append(panel);
   const say = (text) => { status.textContent = text; };
   const report = (text) => { say(text); console.log(text); };
+  const fields = {};
+  const field = (key, label, type, hint = '') => {
+    const row = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = type;
+    if (type === 'checkbox') {
+      Object.assign(row.style, { display: 'flex', gap: '8px', marginTop: '8px', cursor: 'pointer' });
+      input.checked = settings[key];
+      row.append(input, label);
+    } else {
+      Object.assign(row.style, { display: 'block', marginTop: '8px' });
+      Object.assign(input.style, {
+        display: 'block', width: '100%', boxSizing: 'border-box', marginTop: '2px', padding: '6px 8px', font: 'inherit',
+        color: '#fff', background: '#22303c', border: '1px solid #38444d', borderRadius: '6px', colorScheme: 'dark',
+      });
+      input.value = settings[key];
+      input.placeholder = hint;
+      if (type === 'text') input.dir = 'auto';
+      row.append(label, input);
+    }
+    input.oninput = () => {
+      settings[key] = type === 'checkbox' ? input.checked : input.value;
+      // A half-typed date or number reads as empty, which would mean "no limit".
+      input.dataset.bad = input.validity.badInput ? '1' : '';
+      try {
+        localStorage.setItem(STORE, JSON.stringify(settings));
+      } catch {}
+    };
+    fields[key] = input;
+    form.append(row);
+  };
+  field('only', 'Delete only tweets with these words or hashtags', 'text', '#berlin, old job');
+  field('except', 'Keep tweets with these words or hashtags', 'text', '#family, thank you');
+  field('keep', 'Keep these tweets (links)', 'text', 'https://x.com/you/status/123');
+  field('before', 'Delete only tweets before this day', 'date');
+  field('likes', 'Keep my tweets with at least this many likes', 'number', 'off');
+  field('reposts', 'Also undo reposts', 'checkbox');
+  field('replies', 'Also go through the Replies tab', 'checkbox');
+
+  /** The previewed tweets; unticking one adds it to the tweets to keep. */
+  const showList = (found) => {
+    list.replaceChildren(
+      ...found.map((p) => {
+        const row = document.createElement('label');
+        Object.assign(row.style, { display: 'flex', gap: '8px', padding: '5px 0', borderTop: '1px solid #38444d', cursor: 'pointer', fontSize: '13px' });
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = true;
+        box.onchange = () => {
+          const others = fields.keep.value.split(/[\s,]+/).filter((k) => k && !new RegExp(`(^|/)${p.id}\\b`).test(k));
+          fields.keep.value = (box.checked ? others : [...others, p.id]).join(', ');
+          fields.keep.oninput();
+        };
+        const text = document.createElement('span');
+        text.dir = 'auto';
+        text.textContent = `${p.type === 'repost' ? 'Repost: ' : ''}${p.text.slice(0, 90) || '(no text)'} · ${p.date}`;
+        row.append(box, text);
+        return row;
+      }),
+    );
+  };
+
   /** Show buttons and wait for a click; returns its label. */
   const ask = (labels) =>
     new Promise((resolve) => {
@@ -79,6 +163,8 @@
 
   // ---- Reading posts --------------------------------------------------------
   const read = (art) => {
+    // Own text only, not that of a quoted post.
+    const textEl = [...art.querySelectorAll('[data-testid="tweetText"]')].find((el) => !el.closest('[role="link"]'));
     // The post's own date links to it; other links may belong to a quoted post.
     const time = $('time', art);
     const link = time?.closest('a[href*="/status/"]');
@@ -93,12 +179,16 @@
       reposted: !!$('[data-testid="unretweet"]', art),
       date: Date.parse(time.getAttribute('datetime')),
       likes: Number((/\d[\d.,\s]*/.exec(likes)?.[0] ?? '0').replace(/\D/g, '')),
-      text: ($('[data-testid="tweetText"]', art)?.textContent ?? '').slice(0, 80),
+      text: textEl?.textContent ?? '',
+      cutOff: !!$('[data-testid="tweet-text-show-more-link"]', art),
     };
   };
   const wanted = (p) => {
-    if (keep.has(p.id) || (before !== Infinity && !(p.date < before))) return false;
-    return p.mine ? !(KEEP_FROM_LIKES && p.likes >= KEEP_FROM_LIKES) : p.reposted && DELETE_REPOSTS;
+    if (p.mine ? rules.likes && p.likes >= rules.likes : !p.reposted || !settings.reposts) return false;
+    if (rules.keep.has(p.id) || (rules.before !== Infinity && !(p.date < rules.before))) return false;
+    if (rules.only && !rules.only(p.text)) return false;
+    // A long tweet is cut off in the list: a word to keep might be in the hidden part, so leave it.
+    return !(rules.except && (p.cutOff || rules.except(p.text)));
   };
   const posts = () => [...document.querySelectorAll('article')].map(read).filter(Boolean);
 
@@ -151,26 +241,32 @@
       }
     }
   };
-  /** Run `work` on this tab and, if wanted, on the Replies tab. */
-  const onTabs = async (work) => {
-    await work();
-    if (!active() || !INCLUDE_REPLIES || /with_replies/.test(location.pathname)) return;
-    const tab = $('a[role="tab"][href$="/with_replies"]');
-    if (!tab) return report(`Please run it again on https://x.com/${me}/with_replies`);
-    tab.click();
+  const openTab = async (replies) => {
+    const there = () => /with_replies/.test(location.pathname) === replies;
+    if (there()) return true;
+    [...document.querySelectorAll('a[role="tab"]')].find((a) => a.getAttribute('href').toLowerCase() === `/${me}${replies ? '/with_replies' : ''}`)?.click();
     await sleep(3000);
-    if (/with_replies/.test(location.pathname)) await work();
+    return there();
+  };
+  /** Run `work` on this tab, or on Posts and then Replies. */
+  const onTabs = async (work) => {
+    if (!settings.replies) return work();
+    if (await openTab(false)) await work();
+    if (!active()) return;
+    if (await openTab(true)) await work();
+    else console.log(`I couldn't open your replies. Please run the script again on https://x.com/${me}/with_replies`);
   };
 
   const preview = async () => {
     const found = new Map();
     await onTabs(() =>
       pass(found, (p) => {
-        found.set(p.id, { type: p.mine ? 'post/reply' : 'repost', date: new Date(p.date).toLocaleDateString(), likes: p.likes, text: p.text, link: `https://x.com/i/status/${p.id}` });
+        found.set(p.id, { id: p.id, type: p.mine ? 'post/reply' : 'repost', date: new Date(p.date).toLocaleDateString(), likes: p.likes, text: p.text, link: `https://x.com/i/status/${p.id}` });
         say(`Looking … ${found.size} found so far`);
       }),
     );
     console.table([...found.values()]);
+    showList([...found.values()]);
     return found.size;
   };
 
@@ -229,24 +325,35 @@
 
   // ---- Start ----------------------------------------------------------------
   try {
-    const rules = [
-      keep.size && `keeping ${keep.size} listed`,
-      before !== Infinity && `only before ${DELETE_BEFORE}`,
-      KEEP_FROM_LIKES && `keeping ${KEEP_FROM_LIKES}+ likes`,
-      !DELETE_REPOSTS && 'keeping reposts',
-      !INCLUDE_REPLIES && 'this tab only',
-    ].filter(Boolean).join(', ');
-    let text = `@${me}: ${rules || 'deletes everything'}. This can’t be undone.`;
+    let text = `@${me}: choose what to delete. Leave everything empty to delete all. This can’t be undone.`;
     for (;;) {
       say(text);
+      form.style.display = '';
       const choice = await ask(['Preview', 'Delete', 'Close']);
       if (choice === 'Close') break;
+      try {
+        if (Object.values(fields).some((f) => f.dataset.bad)) throw new Error('Please complete the date or number.');
+        rules = readRules();
+      } catch (e) {
+        text = `${e.message} Nothing was deleted.`;
+        continue;
+      }
+      const summary = [
+        settings.only.trim() && `only with: ${settings.only}`,
+        settings.except.trim() && `except with: ${settings.except}`,
+        rules.keep.size && `keeping ${rules.keep.size} chosen`,
+        settings.before && `only before ${settings.before}`,
+        rules.likes && `keeping my tweets with ${rules.likes}+ likes`,
+        settings.reposts ? 'including reposts' : 'keeping reposts',
+      ].filter(Boolean).join('\n');
       stopped = false;
-      if (choice === 'Delete' && !confirm(`Delete the posts of @${me} (${rules || 'everything'})?\n\nThis can't be undone.`)) continue;
+      if (choice === 'Delete' && !confirm(`Delete the tweets of @${me}?\n\n${summary}\n\nThis can't be undone.`)) continue;
+      form.style.display = 'none';
+      list.replaceChildren();
       showStop();
       if (choice === 'Preview') {
         const n = await preview();
-        text = `${n} would be deleted${stopped ? ' (stopped early)' : ''}. The list is in the console. Nothing was deleted yet.`;
+        text = `${n} would be deleted${stopped ? ' (stopped early)' : ''}. Untick the ones you want to keep. Nothing was deleted yet.`;
       } else {
         const n = await wipe();
         text = `${stopped ? 'Stopped' : 'Finished'}. ${n} deleted.`;
